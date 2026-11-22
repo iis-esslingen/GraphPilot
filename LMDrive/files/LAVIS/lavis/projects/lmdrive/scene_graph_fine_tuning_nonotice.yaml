@@ -1,0 +1,83 @@
+ # Copyright (c) 2022, salesforce.com, inc.
+ # All rights reserved.
+ # SPDX-License-Identifier: BSD-3-Clause
+ # For full license text, see the LICENSE file in the repo root or https://opensource.org/licenses/BSD-3-Clause
+
+# [GraphPilot] LMDrive SG10 training configuration (default: Actor-Only + Text + Template V3 -> 51.8 DS)
+model:
+  arch: vicuna_drive
+  model_type: vicuna7b
+  preception_model: memfuser_baseline_e1d3_return_feature
+  preception_model_ckpt: /path/to/LMDrive-vision-encoder-r50-v1.0/vision-encoder-r50.pth.tar # TODO: update path to your vision encoder checkpoint
+  load_pretrained_preception_model: True
+  llm_model: /path/to/llava-v1.5-7b # TODO: update path to your base LLaVA-v1.5-7B model
+  llm_pretrained_ckpt: /path/to/LMDrive-llava-v1.5-7b-v1.0/llava-v1.5-checkpoint.pth # TODO: update path to your LMDrive checkpoint
+  load_pretrained_llm_model: True
+  freeze_vit: True
+  max_txt_len: 1500 # max length of instruction + serialized scene graph
+  use_extra_prompt: False
+  use_notice_prompt: False
+  split_section_num_for_visual_encoder: 2
+
+datasets:
+  carla_voice:
+    build_info:
+      annotations:
+        train:
+          storage: '/path/to/LMDrive/dataset' # TODO: update path to your dataset root
+          towns: [1,2,3,4,5,6,7,10]
+          weathers: [0,1,2,3,4,5,6,7,8,9,10,11,14,15,16,17,18,19]
+          scale: [0.95, 1.05]
+          enable_start_frame_augment: True
+          token_max_length: 40
+          enable_notice: False
+          enable_scene_graph: True # Set to False for graph-free baseline (SG00-FT)
+          # Supported scene_text_version options:
+          #   - Template V1: "v1" (Text), "v1_json", "v1_yaml"
+          #   - Template V2: "v2" (Text), "v2_json", "v2_yaml"
+          #   - Template V3: "v3" (Text), "v3_json", "v3_yaml", "v3_empty", "v3_no-relations"
+          scene_text_version: "v3"
+          # Graph abstraction level (both False -> Full graph):
+          road_level: False # Collapse lanes into parent roads (Road-Level)
+          actor_only: True  # Keep only actors and pairwise relations (Actor-Only)
+        val:
+          storage: '/path/to/LMDrive/dataset' # TODO: update path to your dataset root
+          towns: [1,2,3,4,5,6,7,10]
+          weathers: [12,13,20]
+          scale: [0.95, 1.05]
+          enable_start_frame_augment: True
+          token_max_length: 40
+          enable_notice: False
+          enable_scene_graph: True
+          scene_text_version: "v3" # Match train scene_text_version
+          road_level: False
+          actor_only: True
+
+run:
+  task: carla_drive
+  lr_sched: "linear_warmup_cosine_lr"
+  init_lr: 1e-4
+  min_lr: 1e-5
+  warmup_lr: 1e-6
+
+  weight_decay: 0.06
+  max_epoch: 5
+  batch_size_train: 1
+  batch_size_eval: 1
+  num_workers: 8
+  warmup_steps: 2000
+
+  seed: 42
+  output_dir: "output/sg10_actor_only_text_v3"
+
+  amp: True
+  resume_ckpt_path: null
+
+  evaluate: False
+  train_splits: ["train"]
+  valid_splits: ["val"]
+
+  device: "cuda"
+  world_size: 8 # Update according to total number of GPUs
+  dist_url: "env://"
+  distributed: True

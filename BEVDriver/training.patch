@@ -1,0 +1,462 @@
+diff --git a/BEVDriver/LAVIS/lavis/datasets/builders/carla_dataset_builder.py b/BEVDriver/LAVIS/lavis/datasets/builders/carla_dataset_builder.py
+index 5ce5ea9..20da39b 100644
+--- a/BEVDriver/LAVIS/lavis/datasets/builders/carla_dataset_builder.py
++++ b/BEVDriver/LAVIS/lavis/datasets/builders/carla_dataset_builder.py
+@@ -52,6 +52,13 @@ class CarlaDatasetBuilder(BaseDatasetBuilder):
+             scale = ann_info.get(split).scale
+             enable_start_frame_augment = ann_info.get(split).enable_start_frame_augment
+             token_max_length = ann_info.get(split).token_max_length
++            enable_notice = getattr(ann_info.get(split), "enable_notice", False)
++
++            # [GraphPilot] Scene-graph conditioning flags (off by default)
++            enable_scene_graph = getattr(ann_info.get(split), "enable_scene_graph", False)
++            scene_text_version = getattr(ann_info.get(split), "scene_text_version", "")
++            road_level = getattr(ann_info.get(split), "road_level", False)
++            actor_only = getattr(ann_info.get(split), "actor_only", False)
+ 
+             # create datasets
+             datasets[split] = CarlaVoiceDataset(
+@@ -61,6 +68,11 @@ class CarlaDatasetBuilder(BaseDatasetBuilder):
+                 scale=scale,
+                 enable_start_frame_augment=enable_start_frame_augment,
+                 token_max_length=token_max_length,
++                enable_notice=enable_notice,
++                enable_scene_graph=enable_scene_graph,
++                scene_text_version=scene_text_version,
++                road_level=road_level,
++                actor_only=actor_only,
+             )
+ 
+         return datasets
+diff --git a/BEVDriver/LAVIS/lavis/datasets/datasets/carla_dataset_llm.py b/BEVDriver/LAVIS/lavis/datasets/datasets/carla_dataset_llm.py
+index 0dc7da8..acad74f 100644
+--- a/BEVDriver/LAVIS/lavis/datasets/datasets/carla_dataset_llm.py
++++ b/BEVDriver/LAVIS/lavis/datasets/datasets/carla_dataset_llm.py
+@@ -15,6 +15,7 @@ from torch.utils.data.dataloader import default_collate
+ 
+ from .base_io_dataset import BaseIODataset
+ from .transforms_carla_factory import create_carla_rgb_transform
++from graphpilot.prompts import load_and_format_scene_graph_prompt  # [GraphPilot]
+ 
+ 
+ # Taken from the LMDrive Project (OpenDILab)
+@@ -163,6 +164,11 @@ class CarlaVoiceDataset(BaseIODataset):
+         sample_interval=2,
+         enable_start_frame_augment=False,
+         enable_notice=False,
++        # [GraphPilot] Off by default to preserve upstream behavior
++        enable_scene_graph=False,
++        scene_text_version="v2_yaml",
++        road_level=False,
++        actor_only=False,
+         **kwargs,
+     ):
+         super().__init__()
+@@ -199,6 +205,12 @@ class CarlaVoiceDataset(BaseIODataset):
+             for key in raw_notice_data:
+                 self.notice_data[os.path.join(dataset_root, key)] = raw_notice_data[key]
+ 
++        # [GraphPilot] Store scene-graph configuration
++        self.enable_scene_graph = enable_scene_graph
++        self.scene_text_version = scene_text_version
++        self.road_level = road_level
++        self.actor_only = actor_only
++
+     def collater(self, samples):
+         return default_collate(samples)
+ 
+@@ -436,6 +448,7 @@ class CarlaVoiceDataset(BaseIODataset):
+         processed_data['target_point'] = torch.from_numpy(target_points).float()
+         processed_data['valid_frames'] = valid_frames
+         processed_data['text_input'] = instruction_text
++        processed_data['nav_input'] = instruction_text  # [GraphPilot] Clean navigation command for Q-Former
+         processed_data['text_before_img'] = '|'.join(text_before_img)
+         processed_data['text_after_img'] = '|'.join(text_after_img)
+         processed_data['ego_throttles'] = ego_throttles
+@@ -448,6 +461,17 @@ class CarlaVoiceDataset(BaseIODataset):
+             processed_data['notice_frame_id'] = notice_frame_id
+             processed_data['notice_text'] = notice_text
+ 
++        # [GraphPilot] Inject serialized scene graph into LLM prompt during training
++        if self.enable_scene_graph:
++            processed_data['text_input'] = load_and_format_scene_graph_prompt(
++                route_path=route_path,
++                frame_id=end_frame_id - 1,
++                instruction_text=instruction_text,
++                scene_text_version=self.scene_text_version,
++                road_level=self.road_level,
++                actor_only=self.actor_only,
++            )
++
+         return processed_data
+     
+ 
+diff --git a/BEVDriver/LAVIS/lavis/models/drive_models/drive.py b/BEVDriver/LAVIS/lavis/models/drive_models/drive.py
+index f193a98..9c91c7b 100644
+--- a/BEVDriver/LAVIS/lavis/models/drive_models/drive.py
++++ b/BEVDriver/LAVIS/lavis/models/drive_models/drive.py
+@@ -15,6 +15,7 @@ from lavis.models.blip2_models.blip2 import disabled_train
+ from lavis.models.bevllm_models.bevllm import BEVLLMBase as Blip2Base 
+ 
+ from timm import create_model
++import os  # [GraphPilot]
+ 
+ 
+ class LayerNorm(nn.LayerNorm):
+@@ -46,7 +47,9 @@ class Blip2VicunaDrive(Blip2Base):
+         self,
+         encoder_model="",
+         encoder_model_ckpt='',
+-        load_pretrained=True,
++        load_pretrained_encoder_model=True,  # [GraphPilot]
++        llm_pretrained_ckpt='',  # [GraphPilot]
++        load_pretrained_llm_model=False,  # [GraphPilot]
+         img_size=224,
+         drop_path_rate=0,
+         use_grad_checkpoint=False,
+@@ -82,7 +85,7 @@ class Blip2VicunaDrive(Blip2Base):
+         logging.info(f"number of output features: {self.bev_encoder.embed_dim}") # 256
+         
+         self.ln_vision = LayerNorm(self.bev_encoder.embed_dim)
+-        if load_pretrained:
++        if load_pretrained_encoder_model:  # [GraphPilot]
+             pretrain_weights = torch.load(encoder_model_ckpt, map_location=torch.device('cpu'))['state_dict']
+             self.bev_encoder.load_state_dict(pretrain_weights, strict=False)
+ 
+@@ -104,6 +107,15 @@ class Blip2VicunaDrive(Blip2Base):
+             self.llm_tokenizer = LlamaTokenizer.from_pretrained(llm_model, use_fast=False, truncation_side="left")
+             self.llm_model = LlamaForCausalLM.from_pretrained(llm_model, torch_dtype=torch.float16, low_cpu_mem_usage=True)
+ 
++        # [GraphPilot] Optional LLM checkpoint loading
++        if load_pretrained_llm_model and os.path.isfile(llm_pretrained_ckpt):
++            print(f"Loading weights from llm_pretrained_ckpt: {llm_pretrained_ckpt}")
++            ckpt = torch.load(llm_pretrained_ckpt, map_location='cpu')
++            if 'model' in ckpt:
++                ckpt = ckpt['model']
++            missing_keys, unexpected_keys = self.llm_model.load_state_dict(ckpt, strict=False)
++            print(f"Loaded llm_pretrained_ckpt. Missing keys: {len(missing_keys)}, Unexpected keys: {len(unexpected_keys)}")
++
+ 
+         self.llm_tokenizer.add_special_tokens({'pad_token': '[PAD]'})
+         self.llm_tokenizer.add_special_tokens({'bos_token': '</s>'})
+@@ -251,7 +263,7 @@ class Blip2VicunaDrive(Blip2Base):
+             temp_end_flag_pos_list = []
+             for j in range(valid_frames[i]):
+                 p_before_tokens = self.llm_tokenizer(before_texts[j], return_tensors="pt", add_special_tokens=False).to(image_embeds.device)
+-                p_after_tokens = self.llm_tokenizer(before_texts[j], return_tensors="pt", add_special_tokens=False).to(image_embeds.device)
++                p_after_tokens = self.llm_tokenizer(after_texts[j], return_tensors="pt", add_special_tokens=False).to(image_embeds.device)  # [GraphPilot] bugfix
+                 p_before_embed = self.llm_model.get_input_embeddings()(p_before_tokens.input_ids)
+                 p_after_embed = self.llm_model.get_input_embeddings()(p_after_tokens.input_ids)
+                 p_embed = torch.cat([p_before_embed, image_embeds[i][j][None], p_after_embed], dim=1)
+@@ -310,12 +322,15 @@ class Blip2VicunaDrive(Blip2Base):
+             t = image_embeds.size(1)
+             image_embeds = image_embeds.view(bs*t, *image_embeds.size()[2:])
+ 
++        # [GraphPilot] Keep Q-Former conditioned on navigation command only; LLM receives scene-graph prompt
++        qformer_texts = samples.get("nav_input", samples["text_input"])
++
+         image_embeds = self.ln_vision(image_embeds)
+         
+         if self.has_qformer:
+             query_tokens = self.query_tokens.expand(image_embeds.shape[0], -1, -1)
+             text_Qformer = self.llm_tokenizer(
+-                [i for i in samples['text_input'] for _ in range(t)],
++                [i for i in qformer_texts for _ in range(t)],
+                 padding='longest',
+                 truncation=True,
+                 max_length=self.max_txt_len,
+@@ -481,9 +496,14 @@ class Blip2VicunaDrive(Blip2Base):
+     def from_config(cls, cfg):
+         encoder_model = cfg.get("encoder_model")
+         encoder_model_ckpt = cfg.get("encoder_model_ckpt")
+-        load_pretrained = cfg.get('load_pretrained', True)
+-        img_size = cfg.get("image_size")
++        # [GraphPilot] Backwards-compatible with upstream `load_pretrained`
++        load_pretrained_encoder_model = cfg.get(
++            "load_pretrained_encoder_model", cfg.get("load_pretrained", True)
++        )
+         llm_model = cfg.get("llm_model")
++        llm_pretrained_ckpt = cfg.get("llm_pretrained_ckpt", "")
++        load_pretrained_llm_model = cfg.get("load_pretrained_llm_model", False)
++        img_size = cfg.get("image_size")
+ 
+         drop_path_rate = cfg.get("drop_path_rate", 0)
+         use_grad_checkpoint = cfg.get("use_grad_checkpoint", False)
+@@ -501,12 +521,14 @@ class Blip2VicunaDrive(Blip2Base):
+             img_size=img_size,
+             encoder_model=encoder_model,
+             encoder_model_ckpt=encoder_model_ckpt,
+-            load_pretrained=load_pretrained,
++            load_pretrained_encoder_model=load_pretrained_encoder_model,
++            llm_model=llm_model,
++            llm_pretrained_ckpt=llm_pretrained_ckpt,
++            load_pretrained_llm_model=load_pretrained_llm_model,
+             drop_path_rate=drop_path_rate,
+             use_grad_checkpoint=use_grad_checkpoint,
+             vit_precision=vit_precision,
+             freeze_vit=freeze_vit,
+-            llm_model=llm_model,
+             max_txt_len=max_txt_len,
+             use_extra_prompt=use_extra_prompt,
+             freeze_decoder_of_bev_encoder=freeze_decoder_of_bev_encoder,
+diff --git a/BEVDriver/LAVIS/lavis/projects/bevdriver/scene_graph_fine_tuning.yaml b/BEVDriver/LAVIS/lavis/projects/bevdriver/scene_graph_fine_tuning.yaml
+new file mode 100644
+index 0000000..656c863
+--- /dev/null
++++ b/BEVDriver/LAVIS/lavis/projects/bevdriver/scene_graph_fine_tuning.yaml
+@@ -0,0 +1,81 @@
++ # Copyright (c) 2022, salesforce.com, inc.
++ # All rights reserved.
++ # SPDX-License-Identifier: BSD-3-Clause
++ # For full license text, see the LICENSE file in the repo root or https://opensource.org/licenses/BSD-3-Clause
++
++# [GraphPilot] BEVDriver SG10 training configuration (default: Actor-Only + YAML + Template V2 -> 56.1 DS)
++model:
++  arch: vicuna_drive
++  model_type: vicuna7b
++  load_pretrained_encoder_model: True
++  encoder_model: bevdriver_encoder
++  encoder_model_ckpt: /path/to/BEV_encoder_model/last.pth.tar # TODO: update path to your BEV encoder checkpoint
++  load_pretrained_llm_model: True
++  llm_model: /path/to/llama-7b # TODO: update path to your base LLaMA-7B model
++  llm_pretrained_ckpt: /path/to/bevdriver_model/checkpoint_best.pth # TODO: update path to your BEVDriver checkpoint
++  freeze_vit: True
++  max_txt_len: 1500 # max length of instruction + serialized scene graph
++  use_extra_prompt: False
++  split_section_num_for_bev_encoder: 2
++
++datasets:
++  carla_voice:
++    build_info:
++      annotations:
++        train:
++          storage: '/path/to/LMDrive/dataset' # TODO: update path to your dataset root
++          towns: [1,2,3,4,5,6,7,10]
++          weathers: [0,1,2,3,4,5,6,7,8,9,10,11,14,15,16,17,18,19]
++          scale: [0.95, 1.05]
++          enable_start_frame_augment: True
++          token_max_length: 40
++          enable_scene_graph: True # Set to False for graph-free baseline (SG00-FT)
++          # Supported scene_text_version options:
++          #   - Template V1: "v1" (Text), "v1_json", "v1_yaml"
++          #   - Template V2: "v2" (Text), "v2_json", "v2_yaml"
++          #   - Template V3: "v3" (Text), "v3_json", "v3_yaml", "v3_empty", "v3_no-relations"
++          scene_text_version: "v2_yaml"
++          # Graph abstraction level (both False -> Full graph):
++          road_level: False # Collapse lanes into parent roads (Road-Level)
++          actor_only: True  # Keep only actors and pairwise relations (Actor-Only)
++        val:
++          storage: '/path/to/LMDrive/dataset' # TODO: update path to your dataset root
++          towns: [1,2,3,4,5,6,7,10]
++          weathers: [12,13,20]
++          scale: [0.95, 1.05]
++          enable_start_frame_augment: True
++          token_max_length: 40
++          enable_scene_graph: True
++          scene_text_version: "v2_yaml" # Match train scene_text_version
++          road_level: False
++          actor_only: True
++
++run:
++  task: carla_drive
++  lr_sched: "linear_warmup_cosine_lr"
++  init_lr: 1e-4
++  min_lr: 1e-5
++  warmup_lr: 1e-6
++
++  weight_decay: 0.06
++  max_epoch: 5
++  batch_size_train: 1
++  batch_size_eval: 1
++  num_workers: 8
++  warmup_steps: 2000
++
++  seed: 42
++  output_dir: "output/sg10_actor_only_yaml_v2"
++
++  amp: True
++  resume_ckpt_path: null
++
++  evaluate: False
++  train_splits: ["train"]
++  valid_splits: ["val"]
++
++  device: "cuda"
++  world_size: 8 # Update according to total number of GPUs
++  dist_url: "env://"
++  distributed: True
++  distributed_backend: "nccl"
+diff --git a/BEVDriver/LAVIS/run_scene_graph_fine_tuning.sh b/BEVDriver/LAVIS/run_scene_graph_fine_tuning.sh
+new file mode 100755
+index 0000000..59a4627
+--- /dev/null
++++ b/BEVDriver/LAVIS/run_scene_graph_fine_tuning.sh
+@@ -0,0 +1,48 @@
++#!/bin/bash
++#SBATCH --job-name=bevdriver_graphpilot_ft
++#SBATCH --nodes=8
++#SBATCH --gres=gpu:1
++#SBATCH --ntasks-per-node=1
++#SBATCH --cpus-per-task=48
++#SBATCH --mem=200G
++#SBATCH --time=48:00:00
++#SBATCH --output=../train_logs/%x_%j.out
++#SBATCH --error=../train_logs/%x_%j.err
++
++# [GraphPilot] Example multi-node SLURM training script for BEVDriver
++set -euo pipefail
++
++LAVIS_DIR="${SLURM_SUBMIT_DIR:-$(pwd)}"
++REPO_ROOT="$(cd "$LAVIS_DIR/.." && pwd)"
++
++mkdir -p "$REPO_ROOT/train_logs"
++
++export PYTHONPATH="${PYTHONPATH:-}:$REPO_ROOT:$REPO_ROOT/BEV_encoder"
++
++CONFIG_BASE_PATH="$LAVIS_DIR/lavis/projects/bevdriver"
++CONFIG_PATH="${1:-$CONFIG_BASE_PATH/scene_graph_fine_tuning.yaml}"
++
++echo "REPO_ROOT: $REPO_ROOT"
++echo "CONFIG_PATH: $CONFIG_PATH"
++echo "SLURM_JOB_ID: ${SLURM_JOB_ID:-N/A}  NODES: ${SLURM_JOB_NUM_NODES:-1}"
++
++cd "$LAVIS_DIR"
++
++start_ts=$(date +%s)
++echo "[INFO] Job ${SLURM_JOB_ID:-N/A} started at $(date)"
++
++srun python -m torch.distributed.run \
++    --nnodes="${SLURM_JOB_NUM_NODES:-1}" \
++    --nproc_per_node="${NPROC_PER_NODE:-1}" \
++    --node_rank="${SLURM_NODEID:-0}" \
++    --rdzv_id="${SLURM_JOB_ID:-0}" \
++    --rdzv_backend=c10d \
++    --rdzv_endpoint="$(scontrol show hostname "$SLURM_JOB_NODELIST" | head -n1):29500" \
++    train.py --cfg-path "$CONFIG_PATH"
++
++end_ts=$(date +%s)
++elapsed=$(( end_ts - start_ts ))
++
++printf "[INFO] Job %s finished at %s\n" "${SLURM_JOB_ID:-N/A}" "$(date)"
++printf "[INFO] Elapsed wall time: %02dh:%02dm:%02ds\n" \
++        $((elapsed/3600)) $((elapsed%3600/60)) $((elapsed%60))
+diff --git a/BEVDriver/leaderboard/scripts/run_evaluation.sh b/BEVDriver/leaderboard/scripts/run_evaluation.sh
+index ca40ccd..b98959e 100755
+--- a/BEVDriver/leaderboard/scripts/run_evaluation.sh
++++ b/BEVDriver/leaderboard/scripts/run_evaluation.sh
+@@ -1,22 +1,34 @@
+ #!/bin/bash
+-#SBATCH --job-name=run_evaluation       
+-#SBATCH --nodes=1                     
+-#SBATCH --ntasks=1         
+-#SBATCH --export=NONE            
+-#SBATCH --time=24:00:00    
+-#SBATCH --gres=gpu:1
+-#SBATCH --output=eval_output.txt
+-#SBATCH --error=eval_error.txt
+-
+-conda activate bevdriver
+-
+-export XDG_RUNTIME_DIR="/tmp/runtime-$USER"
++# [GraphPilot] Headless CARLA evaluation script supporting env-var overrides
++
++BENCHMARK="${1:-benchmark_long}"
++export BENCHMARK
++
++export CARLA_ROOT="${CARLA_ROOT:-carla}"
++export SDL_AUDIODRIVER=dummy
++export ALSA_CARD=none
++
+ export PT=$(($RANDOM % 1000 + 16000))
+-bash carla/CarlaUE4.sh -RenderOffScreen --world-port=$PT &
++bash "${CARLA_ROOT}/CarlaUE4.sh" --world-port=$PT -RenderOffScreen &
++CARLA_PID=$!
++trap "kill $CARLA_PID 2>/dev/null || true" EXIT
++
++# Wait for CARLA server to accept connections
++echo "Waiting for CARLA to be ready on port $PT..."
++RETRIES=100
++until nc -z localhost $PT || [ $RETRIES -eq 0 ]; do
++  echo "Still waiting for CARLA... ($RETRIES retries left)"
++  sleep 10
++  ((RETRIES--))
++done
+ 
+-sleep 20
++if [ "$RETRIES" -eq 0 ]; then
++    echo "Error: CARLA simulator failed to start within expected time."
++    exit 1
++fi
++
++echo "CARLA ready, launching leaderboard_evaluator.py"
+ 
+-export CARLA_ROOT=carla
+ export CARLA_SERVER=${CARLA_ROOT}/CarlaUE4.sh
+ export PYTHONPATH=$PYTHONPATH:${CARLA_ROOT}/PythonAPI
+ export PYTHONPATH=$PYTHONPATH:${CARLA_ROOT}/PythonAPI/carla
+@@ -24,36 +36,35 @@ export PYTHONPATH=$PYTHONPATH:$CARLA_ROOT/PythonAPI/carla/dist/carla-0.9.10-py3.
+ export PYTHONPATH=$PYTHONPATH:leaderboard
+ export PYTHONPATH=$PYTHONPATH:leaderboard/team_code
+ export PYTHONPATH=$PYTHONPATH:scenario_runner
++export PYTHONPATH=$PYTHONPATH:LAVIS
++export PYTHONPATH=$PYTHONPATH:$(pwd)
+ 
+ export LEADERBOARD_ROOT=leaderboard
+ export CHALLENGE_TRACK_CODENAME=SENSORS
+-export PORT=$PT # same as the carla server port
+-export TM_PORT=$(($PT+500)) # port for traffic manager, required when spawning multiple servers/clients
+-export DEBUG_CHALLENGE=0
+-export REPETITIONS=1 # multiple evaluation runs
+-export ROUTES=langauto/benchmark_long.xml
+-export TEAM_AGENT=leaderboard/team_code/bevdriver_agent.py # agent
+-export TEAM_CONFIG=leaderboard/team_code/bevdriver_config.py # model checkpoint, not required for expert
+-export CHECKPOINT_ENDPOINT=results/sample_result.json # results file
+-#export SCENARIOS=leaderboard/data/scenarios/no_scenarios.json #town05_all_scenarios.json
+-export SCENARIOS=leaderboard/data/official/all_towns_traffic_scenarios_public.json
+-export SAVE_PATH=data/eval # path for saving episodes while evaluating
+-export RESUME=True
+-export SDL_VIDEODRIVER=dummy
++export PORT=$PT
++export TM_PORT=$(($PT+500))
++export DEBUG_CHALLENGE=${DEBUG_CHALLENGE:-0}
++export REPETITIONS=${REPETITIONS:-3}
++export ROUTES=${ROUTES:-langauto/${BENCHMARK}.xml}
++export TEAM_AGENT=${TEAM_AGENT:-leaderboard/team_code/bevdriver_agent.py}
++export TEAM_CONFIG=${TEAM_CONFIG:-leaderboard/team_code/bevdriver_config.py}
++export CHECKPOINT_ENDPOINT=${CHECKPOINT_ENDPOINT:-results/${BENCHMARK}_results.json}
++export SCENARIOS=${SCENARIOS:-leaderboard/data/official/all_towns_traffic_scenarios_public.json}
++export RESUME=${RESUME:-True}
++
++mkdir -p "$(dirname "$CHECKPOINT_ENDPOINT")"
++
+ echo ${LEADERBOARD_ROOT}/leaderboard/leaderboard_evaluator.py
+-python3 -u  ${LEADERBOARD_ROOT}/leaderboard/leaderboard_evaluator.py \
+---scenarios=${SCENARIOS}  \
+---maxScenarios=10 \
+---routes=${ROUTES} \
+---repetitions=${REPETITIONS} \
+---track=${CHALLENGE_TRACK_CODENAME} \
+---checkpoint=${CHECKPOINT_ENDPOINT} \
+---agent=${TEAM_AGENT} \
+---agent-config=${TEAM_CONFIG} \
+---debug=${DEBUG_CHALLENGE} \
+---record=${RECORD_PATH} \
+---resume=${RESUME} \
+---port=${PORT} \
+---trafficManagerPort=${TM_PORT}
+-
+-conda deactivate
+\ No newline at end of file
++python3 -u ${LEADERBOARD_ROOT}/leaderboard/leaderboard_evaluator.py \
++  --scenarios=${SCENARIOS} \
++  --routes=${ROUTES} \
++  --repetitions=${REPETITIONS} \
++  --track=${CHALLENGE_TRACK_CODENAME} \
++  --checkpoint=${CHECKPOINT_ENDPOINT} \
++  --agent=${TEAM_AGENT} \
++  --agent-config=${TEAM_CONFIG} \
++  --debug=${DEBUG_CHALLENGE} \
++  --record=${RECORD_PATH} \
++  --resume=${RESUME} \
++  --port=${PORT} \
++  --trafficManagerPort=${TM_PORT}

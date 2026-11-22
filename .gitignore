@@ -1,0 +1,20 @@
+# Raw / local working directories (not part of the public release)
+/_raw/
+/papers/
+
+# Python build & bytecode artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

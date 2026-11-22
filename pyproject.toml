@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=42", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "graphpilot"
+version = "0.1.0"
+description = "Grounded Scene Graph Conditioning for Language-Based Autonomous Driving (WACV 2027)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Fabian Schmidt" },
+    { name = "Markus Enzweiler" },
+    { name = "Abhinav Valada" },
+]
+dependencies = [
+    "networkx",
+    "numpy",
+    "pyyaml",
+    "shapely",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+viz = [
+    "matplotlib",
+    "pydot",
+]
+
+[project.scripts]
+graphpilot-convert = "graphpilot.scripts.batch_convert_carla:main"
+
+[tool.setuptools.packages.find]
+include = ["graphpilot*"]

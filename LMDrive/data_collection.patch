@@ -1,0 +1,190 @@
+diff --git a/leaderboard/team_code/auto_pilot.py b/leaderboard/team_code/auto_pilot.py
+index 27cfd04..e0a3bbf 100644
+--- a/leaderboard/team_code/auto_pilot.py
++++ b/leaderboard/team_code/auto_pilot.py
+@@ -1,4 +1,5 @@
+ import os
++import sys  # [GraphPilot]
+ import time
+ import datetime
+ import pathlib
+@@ -12,7 +13,14 @@ from itertools import chain
+ import numpy as np
+ import cv2
+ import carla
+-from carla_birdeye_view import BirdViewProducer, BirdViewCropType, PixelDimensions
++# [GraphPilot] OpenCV 4 compatibility & optional birdview dependency
++try:
++    if not hasattr(cv2, "cv2"):
++        cv2.cv2 = cv2
++        sys.modules["cv2.cv2"] = cv2
++    from carla_birdeye_view import BirdViewProducer, BirdViewCropType, PixelDimensions
++except ImportError:
++    BirdViewProducer = None
+ from PIL import Image
+ 
+ from team_code.map_agent import MapAgent
+@@ -140,12 +148,16 @@ class AutoPilot(MapAgent):
+             updated_route = self.disturb_waypoints(self._waypoint_planner.route)
+             self._waypoint_planner.route = updated_route
+ 
+-        self.birdview_producer = BirdViewProducer(
+-            CarlaDataProvider.get_client(),  # carla.Client
+-            target_size=PixelDimensions(width=400, height=400),
+-            pixels_per_meter=4,
+-            crop_type=BirdViewCropType.FRONT_AND_REAR_AREA,
+-        )
++        # [GraphPilot] Guard optional birdview producer
++        if BirdViewProducer is not None:
++            self.birdview_producer = BirdViewProducer(
++                CarlaDataProvider.get_client(),  # carla.Client
++                target_size=PixelDimensions(width=400, height=400),
++                pixels_per_meter=4,
++                crop_type=BirdViewCropType.FRONT_AND_REAR_AREA,
++            )
++        else:
++            self.birdview_producer = None
+ 
+     def disturb_waypoints(self, route):
+         updated_route = deque()
+@@ -254,9 +266,12 @@ class AutoPilot(MapAgent):
+         control.throttle = throttle
+         control.brake = float(brake)
+ 
+-        self.birdview = BirdViewProducer.as_rgb(
+-            self.birdview_producer.produce(agent_vehicle=self._vehicle)
+-        )
++        if self.birdview_producer is not None:
++            self.birdview = BirdViewProducer.as_rgb(
++                self.birdview_producer.produce(agent_vehicle=self._vehicle)
++            )
++        else:
++            self.birdview = None
+         if self.step % self.save_skip_frames == 0 and self.save_path is not None:
+             self.save(
+                 near_node,
+@@ -268,6 +283,11 @@ class AutoPilot(MapAgent):
+                 target_speed,
+                 data,
+             )
++            # [GraphPilot] Extract and save scene graph for the current frame
++            self.generate_scene_graph(
++                frame=self.step // self.save_skip_frames,
++                ego_control=control,
++            )
+         else:
+             self.save_odd_lidar(
+                 data
+diff --git a/leaderboard/team_code/base_agent.py b/leaderboard/team_code/base_agent.py
+index 9451a07..7fdb9cc 100644
+--- a/leaderboard/team_code/base_agent.py
++++ b/leaderboard/team_code/base_agent.py
+@@ -16,6 +16,10 @@ from team_code.planner import RoutePlanner
+ import numpy as np
+ from PIL import Image, ImageDraw
+ 
++# [GraphPilot] Scene-graph extraction during CARLA data collection
++from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
++from graphpilot.carla_sgg.sgg import SGG
++
+ 
+ SAVE_PATH = os.environ.get("SAVE_PATH", None)
+ 
+@@ -106,6 +110,7 @@ class BaseAgent(autonomous_agent.AutonomousAgent):
+             (self.save_path / "lidar_odd").mkdir(parents=True, exist_ok=True)
+             (self.save_path / "topdown").mkdir(parents=True, exist_ok=True)
+             (self.save_path / "birdview").mkdir(parents=True, exist_ok=True)
++            (self.save_path / "scene_graph").mkdir(parents=True, exist_ok=True)  # [GraphPilot]
+ 
+             for pos in ["front", "left", "right"]:
+                 for sensor_type in ["rgb"]:
+@@ -128,6 +133,34 @@ class BaseAgent(autonomous_agent.AutonomousAgent):
+         )
+         self._sensors = self.sensor_interface._sensors_objects
+ 
++        # [GraphPilot] Initialize CARLA scene-graph generator when collecting data
++        if self.save_path is not None:
++            self.setup_scene_graph()
++
++    def setup_scene_graph(self):
++        self._carla_client = CarlaDataProvider.get_client()
++        self._world = CarlaDataProvider.get_world()
++
++        all_veh = self._world.get_actors().filter("vehicle.*")
++        heroes = [v for v in all_veh if v.attributes.get("role_name", "") == "hero"]
++        if not heroes:
++            raise RuntimeError("Could not find ego vehicle (role_name='hero')")
++
++        self._ego = heroes[0]
++        self._sgg = SGG(self._carla_client, self._ego.id)
++
++    def generate_scene_graph(self, frame, ego_control, save=True):
++        sg = self._sgg.generate_graph_for_frame(
++            frame_num=frame,
++            ego_control=ego_control,
++        )
++        if save and self.save_path is not None:
++            self._sgg.save_direct(
++                sg=sg,
++                sg_path=os.path.join(self.save_path, "scene_graph", f"{frame:04d}.pkl"),
++            )
++        return sg
++
+     def _get_position(self, tick_data):
+         gps = tick_data["gps"]
+         gps = (gps - self._command_planner.mean) * self._command_planner.scale
+@@ -363,9 +396,11 @@ class BaseAgent(autonomous_agent.AutonomousAgent):
+         json.dump(self.actors_data, f, indent=4)
+         f.close()
+ 
+-        Image.fromarray(self.birdview).save(
+-            self.save_path / "birdview" / ("%04d.jpg" % frame)
+-        )
++        # [GraphPilot] Guard optional birdview producer
++        if getattr(self, "birdview", None) is not None:
++            Image.fromarray(self.birdview).save(
++                self.save_path / "birdview" / ("%04d.jpg" % frame)
++            )
+ 
+         for pos in ["front", "left", "right", "rear"]:
+             name = "rgb_" + pos
+diff --git a/tools/data_preprocessing/batch_convert_scene_graph_data.py b/tools/data_preprocessing/batch_convert_scene_graph_data.py
+new file mode 100755
+index 0000000..3b9d706
+--- /dev/null
++++ b/tools/data_preprocessing/batch_convert_scene_graph_data.py
+@@ -0,0 +1,10 @@
++#!/usr/bin/env python3
++"""
++[GraphPilot] Convert pickled CARLA scene graphs (`*.pkl`) into Full, Road-Level,
++and Actor-Only `.txt`, `.json`, and `.yaml` files for all routes in `dataset_index.txt`.
++"""
++
++from graphpilot.scripts.batch_convert_carla import main
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/data_preprocessing/batch_recollect_data.py b/tools/data_preprocessing/batch_recollect_data.py
+index d2c58f2..db2702e 100644
+--- a/tools/data_preprocessing/batch_recollect_data.py
++++ b/tools/data_preprocessing/batch_recollect_data.py
+@@ -23,6 +23,7 @@ dt["actors_data"] = "%04d.json"
+ dt["3d_bbs"] = "%04d.npy"
+ dt['rgb_full'] = "%04d.jpg"
+ dt['measurements_full'] = '%04d.json'
++dt["scene_graph"] = "%04d.pkl"  # [GraphPilot]
+ 
+ 
+ def process(route):
+diff --git a/tools/data_preprocessing/batch_rm_blocked_data.py b/tools/data_preprocessing/batch_rm_blocked_data.py
+index e05d422..1a930a7 100644
+--- a/tools/data_preprocessing/batch_rm_blocked_data.py
++++ b/tools/data_preprocessing/batch_rm_blocked_data.py
+@@ -21,6 +21,7 @@ dt["actors_data"] = "%04d.json"
+ dt["3d_bbs"] = "%04d.npy"
+ dt['rgb_full'] = "%04d.jpg"
+ dt['measurements_full'] = '%04d.json'
++dt["scene_graph"] = "%04d.pkl"  # [GraphPilot]
+ #3d_bbs  actors_data  affordances  birdview  lidar  lidar_odd  measurements  rgb_front  rgb_left  rgb_rear  rgb_right  topdown
+ #3d_bbs  actors_data  affordances  birdview  lidar  lidar_odd  measurements  measurements_full  rgb_full  topdown
+ 
