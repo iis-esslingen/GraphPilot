@@ -31,6 +31,15 @@ SUPPORTED_SCENE_TEXT_VERSIONS = (
 )
 
 
+def get_scene_graph_ext(scene_text_version: str) -> str:
+    """Return file extension (`'txt'`, `'json'`, or `'yaml'`) for `scene_text_version`."""
+    if "json" in scene_text_version:
+        return "json"
+    if "yaml" in scene_text_version:
+        return "yaml"
+    return "txt"
+
+
 def get_scene_graph_path(
     route_path: Union[str, Path],
     frame_id: int,
@@ -178,3 +187,85 @@ def load_and_format_scene_graph_prompt(
         scene_graph_str=raw_text if ext == "txt" else raw_text.strip(),
         scene_text_version=v,
     )
+
+
+def format_simlingo_driving_prompt(
+    sg_path_raw: Union[str, bytes, Path, None],
+    speed_rounded: float,
+    nav_command: str,
+    scene_text_version: str = "v2_json",
+) -> str:
+    """
+    Build SimLingo's speed + navigation driving prompt conditioned on a
+    precomputed scene-graph file (`V1`, `V2`, or `V3` across `Text`/`JSON`/`YAML`).
+    """
+    v = scene_text_version
+
+    if v == "v3_empty":
+        return (
+            "You are the ego vehicle.\n\n"
+            "## CURRENT SCENE-GRAPH (read-only)\n"
+            "```text\n"
+            "```\n\n"
+            f"## CURRENT SPEED\n{speed_rounded} m/s.\n\n"
+            "## PRIMARY OBJECTIVE\n"
+            "Follow the Navigation Command exactly.\n\n"
+            "## NAVIGATION COMMAND\n"
+            f"{nav_command} Predict the waypoints."
+        )
+
+    if hasattr(sg_path_raw, "decode"):
+        sg_path_str = sg_path_raw.decode("utf-8")
+    else:
+        sg_path_str = str(sg_path_raw) if sg_path_raw is not None else ""
+
+    scene_graph_path = Path(sg_path_str) if sg_path_str else None
+
+    if scene_graph_path is None or not scene_graph_path.exists():
+        sg_str = "NONE"
+        prefix = "json" if "json" in v else ("yaml" if "yaml" in v else "text")
+    else:
+        sg_str = scene_graph_path.read_text(encoding="utf-8")
+        if "json" in v:
+            sg_str = sg_str.strip()
+            prefix = "json"
+        elif "yaml" in v:
+            sg_str = sg_str.strip()
+            prefix = "yaml"
+        else:
+            if v in {"v3", "v3_no-relations"}:
+                sg_str = parse_scenegraph_text_to_structured(
+                    sg_str, remove_relations=(v == "v3_no-relations")
+                )
+            prefix = "text"
+
+    if v in {"v1", "v1_json", "v1_yaml"}:
+        return (
+            f"Current speed: {speed_rounded} m/s. {nav_command} "
+            f"Current Scene-Graph where you are the ego vehicle: {sg_str} "
+            "Predict the waypoints."
+        )
+
+    if v in {"v2", "v2_json", "v2_yaml"}:
+        return (
+            "You are the ego vehicle.\n\n"
+            f"## Current scene-graph:\n{sg_str}\n\n"
+            f"## Current speed:\n{speed_rounded} m/s.\n\n"
+            f"## Navigation command:\n{nav_command} Predict the waypoints."
+        )
+
+    if v in {"v3", "v3_no-relations", "v3_json", "v3_yaml"}:
+        return (
+            "You are the ego vehicle.\n\n"
+            "## CURRENT SCENE-GRAPH (read-only)\n"
+            f"```{prefix}\n"
+            f"{sg_str.strip()}\n"
+            "```\n\n"
+            f"## CURRENT SPEED\n{speed_rounded} m/s.\n\n"
+            "## PRIMARY OBJECTIVE\n"
+            "Follow the Navigation Command exactly.\n\n"
+            "## NAVIGATION COMMAND\n"
+            f"{nav_command} Predict the waypoints."
+        )
+
+    raise ValueError(f"Unsupported scene_text_version: {v!r}")

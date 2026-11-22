@@ -71,7 +71,7 @@ cp -r /path/to/GraphPilot/BEVDriver/files/BEVDriver/tools BEVDriver/
 
 1. Run upstream CARLA data collection from the inner `BEVDriver/` folder (`data_collection/base_script.sh`). `auto_pilot.py` saves slimmed ego-centric `nx.MultiDiGraph` snapshots to `<route>/scene_graph/%04d.pkl`.
 2. Run the standard BEVDriver cleaning pipeline (`batch_stat_blocked_data.py` → `batch_rm_blocked_data.py` → `batch_recollect_data.py` → `batch_merge_*.py`).
-3. Batch-convert all `.pkl` graphs into `Full` (`scene_graph/`), `Road-Level` (`scene_graph_road/`), and `Actor-Only` (`scene_graph_actors/`) `.txt`/`.json`/`.yaml` files:
+3. Batch-convert all `.pkl` graphs into `Full` (`%04d.*`), `Road-Level` (`%04d_road_level.*`), and `Actor-Only` (`%04d_actor_only.*`) `.txt`/`.json`/`.yaml` files inside `<route>/scene_graph/`:
 
 ```bash
 cd BEVDriver
@@ -96,7 +96,7 @@ cp -r /path/to/GraphPilot/BEVDriver/files/BEVDriver/leaderboard/scripts BEVDrive
 **2. Configure paths and representation**
 
 Edit `BEVDriver/LAVIS/lavis/projects/bevdriver/scene_graph_fine_tuning.yaml`:
-- Update `encoder_model_ckpt`, `llm_model`, `llm_pretrained_ckpt`, and `storage` (`train` and `val`) to point to your 8-town training dataset (`Towns 1–7, 10`) containing `scene_graph/`, `scene_graph_road/`, and `scene_graph_actors/`.
+- Update `encoder_model_ckpt`, `llm_model`, `llm_pretrained_ckpt`, and `storage` (`train` and `val`) to point to your 8-town training dataset (`Towns 1–7, 10`) containing converted `scene_graph/` annotations.
 - Select the desired GraphPilot configuration (both `train` and `val` splits):
 
 | Setting | `enable_scene_graph` | `actor_only` | `road_level` | `scene_text_version` |

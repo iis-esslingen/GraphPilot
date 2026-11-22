@@ -1,0 +1,450 @@
+diff --git a/simlingo_training/config.py b/simlingo_training/config.py
+index 2a18d18..fd0774d 100644
+--- a/simlingo_training/config.py
++++ b/simlingo_training/config.py
+@@ -42,9 +42,14 @@ class DrivingModelConfig:
+ 
+ @dataclass
+ class DatasetBaseConfig:
+-    data_path: str = "/home/katrinrenz/coding/wayve_carla/database/expertv3_2*"
++    data_path: str = "database/simlingo_dataset"  # [GraphPilot] portable default path
+     bucket_path: str = "data/buckets"
+ 
++    # [GraphPilot] Optional secondary augmented dataset root
++    augment_dataset: bool = False
++    data_path_aug: str = ""
++    bucket_path_aug: str = ""
++
+     cut_bottom_quarter: bool = False
+     use_1d_wps: bool = False
+ 
+@@ -73,6 +78,11 @@ class DatasetBaseConfig:
+     route_as: str = 'target_point_command' # target_point_command, target_point, command
+     use_lmdrive_commands: bool = True
+ 
++    # [GraphPilot] Scene-graph conditioning (empty string -> disabled / upstream behavior)
++    scene_text_version: str = ""
++    road_level: bool = False
++    actor_only: bool = False
++
+ @dataclass
+ class DrivingDatasetConfig:
+     # base: DatasetBaseConfig = field(default_factory=DatasetBaseConfig)
+@@ -120,6 +130,7 @@ class TrainConfig:
+ 
+     seed: int = 42
+     gpus: int = 8
++    num_nodes: int = 1  # [GraphPilot]
+ 
+     resume: bool = False
+     resume_path: Optional[str] = None
+@@ -128,6 +139,8 @@ class TrainConfig:
+     overfit: int = 0
+     fp16_loss_scale: float = 32.0 # 0.0 means dynamic loss scaling, only used with deepspeed
+ 
++    accumulate_grad_batches: int = 1  # [GraphPilot]
++
+     enable_wandb: bool = True
+     wandb_project: Optional[str] = "simlingo"
+     if debug:
+diff --git a/simlingo_training/config/experiment/scene_graph_fine_tuning.yaml b/simlingo_training/config/experiment/scene_graph_fine_tuning.yaml
+new file mode 100644
+index 0000000..f82faee
+--- /dev/null
++++ b/simlingo_training/config/experiment/scene_graph_fine_tuning.yaml
+@@ -0,0 +1,67 @@
++# @package _global_
++# [GraphPilot] SimLingo SG10 training configuration (default: Actor-Only + JSON + Template V2 -> 88.9 DS)
++defaults:
++  - /data_module: carla_bucket_v12_dreamer
++  - /model/vision_model: vlm
++  - /data_module/base_dataset: dataset
++
++model:
++  lr: 1e-6
++  weight_decay: 0.2
++
++  predict_route_as_wps: True
++  speed_wps_mode: 2d
++  language_model:
++    variant: 'OpenGVLab/InternVL2-1B'
++    lora: True
++    lora_alpha: 64
++    lora_r: 32
++    lora_dropout: 0.3
++  vision_model:
++    variant: 'OpenGVLab/InternVL2-1B'
++
++data_module:
++  batch_size: 8
++  num_workers: 8
++  # dreamer_dataset: null
++  base_dataset:
++    data_path: database/simlingo_dataset # TODO: update path to your SimLingo dataset
++    bucket_path: database/bucketsv2_simlingo # TODO: update path to your SimLingo buckets
++    pred_len: 11
++    cut_bottom_quarter: True
++    use_commentary: True
++    use_qa: True
++    qa_augmentation: True
++    img_shift_augmentation: False
++    img_shift_augmentation_prob: 0.5
++    hist_len: 1
++    route_as: target_point_command
++    use_lmdrive_commands: True
++    use_old_towns: True
++    use_town13: True
++    use_safety_flag: True
++    # Scene-graph conditioning configuration (set scene_text_version: "" for SG00-FT baseline):
++    # Supported scene_text_version options:
++    #   - Template V1: "v1" (Text), "v1_json", "v1_yaml"
++    #   - Template V2: "v2" (Text), "v2_json", "v2_yaml"
++    #   - Template V3: "v3" (Text), "v3_json", "v3_yaml", "v3_empty", "v3_no-relations"
++    scene_text_version: "v2_json"
++    # Graph abstraction level (both False -> Full graph):
++    road_level: False # Collapse lanes into parent roads (Road-Level)
++    actor_only: True  # Keep only actors and pairwise relations (Actor-Only)
++
++max_epochs: 2
++val_every_n_epochs: 1
++accumulate_grad_batches: 4
++
++gpus: 8
++num_nodes: 1
++seed: 42
++name: simlingo_sg10_actor_only_json_v2
++resume: False
++resume_path: null
++checkpoint: /path/to/pretrained/simlingo/checkpoint.ckpt # TODO: update path to pretrained SimLingo checkpoint
++
++hydra:
++  run:
++    dir: outputs/${wandb_name}_${name}
+diff --git a/simlingo_training/dataloader/dataset_base.py b/simlingo_training/dataloader/dataset_base.py
+index 4dc056c..a8e5d7b 100644
+--- a/simlingo_training/dataloader/dataset_base.py
++++ b/simlingo_training/dataloader/dataset_base.py
+@@ -26,6 +26,7 @@ from tqdm import tqdm
+ import simlingo_training.utils.transfuser_utils as t_u
+ from simlingo_training.utils.custom_types import DatasetOutput
+ from simlingo_training.utils.projection import get_camera_intrinsics, project_points
++from graphpilot.prompts import get_scene_graph_ext, get_scene_graph_path  # [GraphPilot]
+ 
+ VIZ_DATA = False
+ 
+@@ -58,6 +59,13 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+ 
+         self.temporal_measurements = []
+ 
++        # [GraphPilot] Scene-graph conditioning configuration
++        self.scene_text_version = cfg.get("scene_text_version", "")
++        self.road_level = cfg.get("road_level", False)
++        self.actor_only = cfg.get("actor_only", False)
++        if self.scene_text_version:
++            self.scene_graph_paths = []
++
+         total_routes = 0
+         perfect_routes = 0
+         crashed_routes = 0
+@@ -65,6 +73,16 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+         fail_reasons = {}
+ 
+         repo_path = get_original_cwd()
++
++        # [GraphPilot] Support both relative and absolute dataset/bucket paths
++        def _mkabs(base, p):
++            return p if os.path.isabs(p) else os.path.join(base, p)
++
++        data_root = _mkabs(repo_path, self.data_path)
++        bucket_root = _mkabs(repo_path, self.bucket_path)
++        if getattr(self, "augment_dataset", False):
++            data_root_aug = _mkabs(repo_path, self.data_path_aug)
++            bucket_root_aug = _mkabs(repo_path, self.bucket_path_aug)
+         
+         # load templates
+         template_file = f"{repo_path}/data/augmented_templates/commentary_augmented.json"
+@@ -141,9 +159,17 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+ 
+ 
+         if not self.bucket_name == "all":
+-            with open(f"{repo_path}/" + self.bucket_path + '/buckets_paths.pkl', 'rb') as f:
++            with open(os.path.join(bucket_root, "buckets_paths.pkl"), "rb") as f:
+                 bucket_dict = pkl.load(f)
+ 
++            bucket_dict = rewrite_bucket_paths(bucket_dict, data_root)
++            if getattr(self, "augment_dataset", False):
++                bucket_dict_org = bucket_dict
++                with open(os.path.join(bucket_root_aug, "buckets_paths.pkl"), "rb") as f:
++                    bucket_dict_aug = pkl.load(f)
++                bucket_dict_aug = rewrite_bucket_paths(bucket_dict_aug, data_root_aug)
++                bucket_dict = {key: bucket_dict_org[key] + bucket_dict_aug[key] for key in bucket_dict_org}
++
+             bucket_run_ids = None
+ 
+             # TODO: this is stupid that its manual, should change bucket names to match the saved dict with pathes
+@@ -175,31 +201,33 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+             run_id_dict = {}
+             if bucket_run_ids is not None:
+                 for run_id in bucket_run_ids:
+-                    run_id = run_id.replace('database/simlingo_v2_2025_01_10', self.bucket_path)
+                     run_id_path = Path(run_id)
+-                    run_id_parent = run_id_path.parent
++                    run_id_parent = str(run_id_path.parent)
+                     run_id_name = run_id_path.name
+-                    run_id_absolut = str(run_id_parent)
+-                    run_id_absolut = f"{repo_path}/{str(run_id_parent)}"
+-                    if run_id_absolut not in run_id_dict:
+-                        run_id_dict[run_id_absolut] = [run_id_name]
++                    if run_id_parent not in run_id_dict:
++                        run_id_dict[run_id_parent] = [run_id_name]
+                     else:
+-                        run_id_dict[run_id_absolut].append(run_id_name)
++                        run_id_dict[run_id_parent].append(run_id_name)
++
+ 
++        route_dirs = glob.glob(os.path.join(data_root, "data/simlingo/*/*/*/Town*"))
++        print(f'Found {len(route_dirs)} routes in {data_root}')
+ 
+-        route_dirs = glob.glob(f"{repo_path}/" + self.data_path + '/data/simlingo/*/*/*/Town*')
+-        print(f'Found {len(route_dirs)} routes in {repo_path + self.data_path}')
++        if getattr(self, "augment_dataset", False):
++            route_dirs_aug = glob.glob(os.path.join(data_root_aug, "data/simlingo/*/*/*/Town*"))
++            print(f'Found {len(route_dirs_aug)} augmented routes in {data_root_aug}')
++            route_dirs = route_dirs + route_dirs_aug
+         
+         if not self.use_old_towns:
+             route_dirs = [route_dir for route_dir in route_dirs if 'lb1_split' not in route_dir]
+-            print(f'Found {len(route_dirs)} routes in {repo_path + self.data_path} after filtering out old towns')
++            print(f'Found {len(route_dirs)} routes in {data_root} after filtering out old towns')
+         elif self.use_only_old_towns or self.bucket_name == "old_towns":
+             route_dirs = [route_dir for route_dir in route_dirs if 'lb1_split' in route_dir]
+-            print(f'Found {len(route_dirs)} routes in {repo_path + self.data_path} after filtering out non old towns')
++            print(f'Found {len(route_dirs)} routes in {data_root} after filtering out non old towns')
+         
+ 
+         random.shuffle(route_dirs)
+-        split_percentage = 0.99
++        split_percentage = 0.0 if evaluation else 0.99
+         if dreamer or not self.use_town13:
+             # split the data into official training(Town12 and old Towns) and validation set (Town13)
+             if self.split == "train":
+@@ -330,6 +358,18 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+                 if dreamer:
+                     self.alternative_trajectories.append(dreamer_file_path)
+ 
++                # [GraphPilot] Record precomputed scene-graph path for current frame
++                if self.scene_text_version:
++                    curr_idx = seq + self.hist_len - 1
++                    sg_path = get_scene_graph_path(
++                        route_path=route_dir,
++                        frame_id=curr_idx,
++                        ext=get_scene_graph_ext(self.scene_text_version),
++                        road_level=self.road_level,
++                        actor_only=self.actor_only,
++                    )
++                    self.scene_graph_paths.append(str(sg_path))
++
+         # There is a complex "memory leak"/performance issue when using Python
+         # objects like lists in a Dataloader that is loaded with
+         # multiprocessing, num_workers > 0
+@@ -342,6 +382,8 @@ class BaseDataset(Dataset):  # pylint: disable=locally-disabled, invalid-name
+         self.measurements = np.array(self.measurements).astype(np.string_)
+         if dreamer:
+             self.alternative_trajectories = np.array(self.alternative_trajectories).astype(np.string_)
++        if self.scene_text_version:
++            self.scene_graph_paths = np.array(self.scene_graph_paths).astype(np.string_)
+ 
+         self.sample_start = np.array(self.sample_start)
+         # if rank == 0:
+@@ -884,6 +926,25 @@ def get_camera_distortion():
+     return distortion
+ 
+ 
++# [GraphPilot] Rewrite hardcoded bucket prefixes to actual dataset root
++def rewrite_bucket_paths(bucket_dict: dict, data_root: str):
++    data_root = data_root.rstrip("/")
++    for key, paths in bucket_dict.items():
++        new_paths = []
++        for p in paths:
++            p = p.strip()
++            if os.path.isabs(p):
++                new_paths.append(p)
++                continue
++            idx = p.find("/data/simlingo/")
++            if idx == -1:
++                new_paths.append(f"{data_root}/{p}")
++            else:
++                new_paths.append(f"{data_root}{p[idx:]}")
++        bucket_dict[key] = new_paths
++    return bucket_dict
++
++
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/simlingo_training/dataloader/dataset_driving.py b/simlingo_training/dataloader/dataset_driving.py
+index 8f8a1d5..895a943 100644
+--- a/simlingo_training/dataloader/dataset_driving.py
++++ b/simlingo_training/dataloader/dataset_driving.py
+@@ -16,6 +16,7 @@ import gzip
+ import torch
+ from simlingo_training.utils.custom_types import DatasetOutput
+ from simlingo_training.dataloader.dataset_base import BaseDataset
++from graphpilot.prompts import format_simlingo_driving_prompt  # [GraphPilot]
+ 
+ 
+ VIZ_DATA = False
+@@ -256,17 +257,31 @@ class Data_Driving(BaseDataset):  # pylint: disable=locally-disabled, invalid-na
+             self.num_sampled_per_type['qa'] += 1
+             
+         else:
+-            prompt = f"Current speed: {speed_rounded} m/s. {random.choice(target_options)} Predict the waypoints."
+-            answer = f"Waypoints:"
++            nav_cmd = random.choice(target_options)
++            # [GraphPilot] Inject serialized scene graph into driving prompt when enabled
++            if self.scene_text_version:
++                prompt = format_simlingo_driving_prompt(
++                    sg_path_raw=self.scene_graph_paths[index],
++                    speed_rounded=speed_rounded,
++                    nav_command=nav_cmd,
++                    scene_text_version=self.scene_text_version,
++                )
++            else:
++                prompt = f"Current speed: {speed_rounded} m/s. {nav_cmd} Predict the waypoints."
++            answer = "Waypoints:"
+             self.num_sampled_per_type['driving'] += 1
+ 
+-        # recalculate the probabilties after warmup (when more than 1000 samples have been sampled)
+-        # we do this in case we dont have qa or commentary for every sample otherwise it would lead to undersampling one of those
+-        if sum(self.num_sampled_per_type.values()) > 10000 and sum(self.num_sampled_per_type.values()) % 10000 == 0:
+-            self.prompt_probabilities = {key: 1/value for key, value in self.num_sampled_per_type.items()}
+-            self.prompt_probabilities = {key: value/sum(self.prompt_probabilities.values()) for key, value in self.prompt_probabilities.items()}
+-            print(f"Prompt probabilities: {self.prompt_probabilities}")
+-            print(f"Number of samples per type: {self.num_sampled_per_type}")
++        # [GraphPilot] Laplace-smoothed inverse-frequency prompt mixing (avoids div-by-zero)
++        WARMUP = 10_000
++        total_seen = sum(self.num_sampled_per_type.values())
++        if total_seen > WARMUP and total_seen % WARMUP == 0:
++            counts = dict(self.num_sampled_per_type)
++            smoothed = {k: (v if v > 0 else 1) for k, v in counts.items()}
++            inv = {k: 1.0 / v for k, v in smoothed.items()}
++            Z = sum(inv.values()) if inv else 1.0
++            self.prompt_probabilities = {k: p / Z for k, p in inv.items()}
++            print(f"[PromptMix] probs={self.prompt_probabilities}")
++            print(f"[PromptMix] counts={self.num_sampled_per_type}")
+             
+         answer = answer.replace('..', '.')
+         prompt = prompt.replace('..', '.')
+diff --git a/simlingo_training/train.py b/simlingo_training/train.py
+index 15f1065..f1d3aa1 100644
+--- a/simlingo_training/train.py
++++ b/simlingo_training/train.py
+@@ -50,6 +50,7 @@ def main(cfg: TrainConfig):
+         )
+ 
+     if cfg.checkpoint is not None:
++        print("Load pretrained checkpoint from", cfg.checkpoint)  # [GraphPilot]
+         if os.path.isdir(cfg.checkpoint):
+             state_dict = get_fp32_state_dict_from_zero_checkpoint(cfg.checkpoint)
+         else:
+@@ -128,6 +129,10 @@ def main(cfg: TrainConfig):
+     
+     print(f"Number of GPUS: {cfg.gpus}")
+     overfit = 0
++
++    # [GraphPilot] Support configurable gradient accumulation & multi-node training
++    accumulate_grad_batches = getattr(cfg, "accumulate_grad_batches", 1)
++    print(f"accumulate_grad_batches: {accumulate_grad_batches}")
+     
+     if cfg.gpus >= 1:
+         trainer = Trainer(
+@@ -135,6 +140,7 @@ def main(cfg: TrainConfig):
+             benchmark=True,
+             callbacks=callbacks,
+             devices=cfg.gpus,
++            num_nodes=getattr(cfg, "num_nodes", 1),
+             # enable_checkpointing=False,
+             gradient_clip_val=0.3,
+             # gradient_clip_algorithm="value",
+@@ -149,6 +155,7 @@ def main(cfg: TrainConfig):
+             overfit_batches=overfit,
+             check_val_every_n_epoch=cfg.val_every_n_epochs,
+             # val_check_interval=cfg.val_check_interval,
++            accumulate_grad_batches=accumulate_grad_batches,
+         )
+ 
+     trainer.fit(model, data_module, ckpt_path=resume_path)
+diff --git a/simlingo_training/train_scene_graph_fine_tuning.sh b/simlingo_training/train_scene_graph_fine_tuning.sh
+new file mode 100644
+index 0000000..13b1291
+--- /dev/null
++++ b/simlingo_training/train_scene_graph_fine_tuning.sh
+@@ -0,0 +1,68 @@
++#!/bin/bash
++#SBATCH --job-name=train_simlingo_scene_graph_ft
++#SBATCH --nodes=1
++#SBATCH --gres=gpu:8
++#SBATCH --ntasks-per-node=1
++#SBATCH --cpus-per-task=48
++#SBATCH --mem=200G
++#SBATCH --time=48:00:00
++#SBATCH --partition=gpu8
++#SBATCH --output=train_logs/%x_%j.out
++#SBATCH --error=train_logs/%x_%j.err
++
++# [GraphPilot] Generic single/multi-node SLURM launcher for SimLingo fine-tuning
++source ~/.bashrc
++conda activate simlingo # TODO: update conda environment name if needed
++
++set -euo pipefail
++
++SUBMIT_DIR="${SLURM_SUBMIT_DIR:-$(pwd)}"
++if [[ "$(basename "$SUBMIT_DIR")" == "simlingo_training" ]]; then
++    REPO_ROOT="$(cd "$SUBMIT_DIR/.." && pwd)"
++else
++    REPO_ROOT="$SUBMIT_DIR"
++fi
++
++mkdir -p "$REPO_ROOT/train_logs" "$SUBMIT_DIR/train_logs"
++
++EXPERIMENT="${1:-scene_graph_fine_tuning}"
++
++echo "REPO_ROOT: $REPO_ROOT"
++echo "EXPERIMENT: $EXPERIMENT"
++echo "SLURM_JOB_ID: ${SLURM_JOB_ID:-N/A}  NODES: ${SLURM_JOB_NUM_NODES:-1}"
++
++export CARLA_ROOT="${CARLA_ROOT:-$REPO_ROOT/carla}"
++export PYTHONPATH="${CARLA_ROOT}/PythonAPI/carla/:${PYTHONPATH:-}:${REPO_ROOT}"
++
++export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
++export MKL_NUM_THREADS=1
++export OPENBLAS_NUM_THREADS=1
++export NUMEXPR_NUM_THREADS=1
++
++export NCCL_DEBUG=WARN
++export WANDB_MODE="${WANDB_MODE:-offline}"
++export HYDRA_FULL_ERROR=1
++export WANDB__SERVICE_WAIT=300
++
++cd "$REPO_ROOT"
++
++start_ts=$(date +%s)
++echo "[INFO] Job ${SLURM_JOB_ID:-N/A} started at $(date)"
++
++if [[ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]]; then
++    unset MASTER_ADDR
++    srun python -u simlingo_training/train.py \
++        experiment="$EXPERIMENT" \
++        num_nodes="${SLURM_JOB_NUM_NODES}"
++else
++    export MASTER_ADDR="${MASTER_ADDR:-localhost}"
++    env -u SLURM_JOB_ID -u SLURM_NTASKS python -u simlingo_training/train.py \
++        experiment="$EXPERIMENT"
++fi
++
++end_ts=$(date +%s)
++elapsed=$(( end_ts - start_ts ))
++
++printf "[INFO] Job %s finished at %s\n" "${SLURM_JOB_ID:-N/A}" "$(date)"
++printf "[INFO] Elapsed wall time: %02dh:%02dm:%02ds\n" \
++        $((elapsed/3600)) $((elapsed%3600/60)) $((elapsed%60))

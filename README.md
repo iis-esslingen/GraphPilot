@@ -15,7 +15,7 @@
 </div>
 
 ## 📢 Updates
-- **[2026/11]** Released the standalone `graphpilot` Python package and integrations for **LMDrive** and **BEVDriver**. **SimLingo** and **SpaceDrive** follow soon.
+- **[2026/11]** Released the standalone `graphpilot` Python package and integrations for **LMDrive**, **BEVDriver**, and **SimLingo**. **SpaceDrive** follows soon.
 - **[2026/10]** *GraphPilot* has been accepted to **WACV 2027**!
 - **[2025/11]** Paper released on arXiv!
 
@@ -39,8 +39,8 @@ Every planner has its own folder with a step-by-step guide, minimal `git apply` 
 |---|---|---|---|---|
 | [LMDrive](https://github.com/opendilab/LMDrive) | LLaVA-v1.5-7B + ResNet-50 | LangAuto (CARLA) | Actor-Only · Text · V3 | [`LMDrive/`](LMDrive) |
 | [BEVDriver](https://github.com/intelligent-vehicles/BEVDriver) | LLaMA-7B (LoRA) + BEV Encoder | LangAuto (CARLA) | Actor-Only · YAML · V2 | [`BEVDriver/`](BEVDriver) |
-| [SimLingo](https://github.com/RenzKa/simlingo) | InternVL2-1B | Bench2Drive (CARLA) | Actor-Only · JSON · V2 | coming soon |
-| [SpaceDrive](https://github.com/zhengchengqian/SpaceDrive) | LLaVA-v1.5-7B + 3D PE | nuScenes (open-loop) | Actor-Only · Text | coming soon |
+| [SimLingo](https://github.com/RenzKa/simlingo) | InternVL2-1B (LoRA) | Bench2Drive (CARLA) | Actor-Only · JSON · V2 | [`SimLingo/`](SimLingo) |
+| [SpaceDrive](https://github.com/zhengchengqian/SpaceDrive) | Qwen2.5-VL-7B (LoRA) + 3D PE | nuScenes (open-loop) | Actor-Only · Text | coming soon |
 
 ## 📊 Results
 
@@ -75,12 +75,20 @@ pip install -e .
 You can use `graphpilot` directly in Python or via its CLI to abstract, serialize, and format scene graphs:
 
 ```python
-from graphpilot import abstract_graph, serialize_graph, format_prompt, load_scene_graph_pkl
+from networkx.readwrite import json_graph
+from graphpilot import (
+    abstract_structural_object_nodes,
+    format_scene_graph_prompt,
+    load_scene_graph,
+    scene_graph_to_prompt_short,
+    slim_graph,
+)
+from graphpilot.carla_sgg.sgg_abstractor import process_to_junction_rsv2
 
-G = load_scene_graph_pkl("route_00/scene_graph/0042.pkl")
-G_actor = abstract_graph(G, level="actor_only")
-sg_text = serialize_graph(G_actor, fmt="text")
-prompt = format_prompt("Turn left at the next intersection.", sg_text, version="v3")
+G = process_to_junction_rsv2(load_scene_graph("route_00/scene_graph/0042.pkl"))
+G_actor = slim_graph(json_graph.node_link_data(abstract_structural_object_nodes(G)), drop_lane_lane_rels=True)
+sg_text = scene_graph_to_prompt_short(G_actor)
+prompt = format_scene_graph_prompt("Turn left at the next intersection.", sg_text, scene_text_version="v3")
 ```
 
 ```bash
@@ -98,12 +106,13 @@ git checkout <tested-commit>
 git apply /path/to/GraphPilot/<Planner>/training.patch
 ```
 
-- **Evaluate `SG10` models (zero test-time overhead):** Because `SG10` uses scene graphs only during training, trained checkpoints plug directly into the unmodified upstream evaluation agent (`lmdriver_agent.py` / `bevdriver_agent.py`).
+- **Evaluate `SG10` models (zero test-time overhead):** Because `SG10` uses scene graphs only during training, trained checkpoints plug directly into the unmodified upstream evaluation agent (`lmdriver_agent.py`, `bevdriver_agent.py`, or `agent_simlingo.py`).
 
 All GraphPilot flags are **off by default**, so patched repositories still reproduce the original planners unchanged. See the per-planner guides for exact commits, configs, and commands:
 
 - [LMDrive guide](LMDrive/README.md)
 - [BEVDriver guide](BEVDriver/README.md)
+- [SimLingo guide](SimLingo/README.md)
 
 ## 📁 Repository Structure
 
@@ -122,11 +131,16 @@ GraphPilot/
 │   ├── training.patch           # Minimal patch for training & LangAuto evaluation
 │   ├── data_collection.patch    # Optional patch for CARLA scene-graph extraction
 │   └── files/                   # Modified files mirroring upstream LMDrive paths
-└── BEVDriver/
+├── BEVDriver/
+│   ├── README.md                # Setup, SG10 fine-tuning, evaluation & CARLA collection guide
+│   ├── training.patch           # Minimal patch for training & LangAuto evaluation
+│   ├── data_collection.patch    # Optional patch for CARLA scene-graph extraction
+│   └── files/                   # Modified files mirroring upstream BEVDriver paths
+└── SimLingo/
     ├── README.md                # Setup, SG10 fine-tuning, evaluation & CARLA collection guide
-    ├── training.patch           # Minimal patch for training & LangAuto evaluation
+    ├── training.patch           # Minimal patch for training & Hydra configuration
     ├── data_collection.patch    # Optional patch for CARLA scene-graph extraction
-    └── files/                   # Modified files mirroring upstream BEVDriver paths
+    └── files/                   # Modified files mirroring upstream SimLingo paths
 ```
 
 ## 📝 Citation
@@ -150,4 +164,4 @@ This work has been funded by the BMFTR under support code 13FH544KB2 (ADRIVE-GPT
 
 ## ⚖️ License
 
-This repository is released under the [Apache License 2.0](LICENSE). Modified files in [`LMDrive/`](LMDrive) and [`BEVDriver/`](BEVDriver) derive from their respective Apache-2.0 upstream repositories (with LAVIS components under BSD-3-Clause), and every GraphPilot modification is marked with `[GraphPilot]`. [`graphpilot/carla_sgg/`](graphpilot/carla_sgg) adapts components from [`less-lab-uva/carla_scene_graphs`](https://github.com/less-lab-uva/carla_scene_graphs) (GPL-3.0); please observe upstream license terms if redistributing the CARLA online extractor.
+This repository is released under the [Apache License 2.0](LICENSE). Modified files in [`LMDrive/`](LMDrive), [`BEVDriver/`](BEVDriver), and [`SimLingo/`](SimLingo) derive from their respective Apache-2.0 upstream repositories (with LAVIS components under BSD-3-Clause and Carla Garage dataloader utilities under MIT), and every GraphPilot modification is marked with `[GraphPilot]`. [`graphpilot/carla_sgg/`](graphpilot/carla_sgg) adapts components from [`less-lab-uva/carla_scene_graphs`](https://github.com/less-lab-uva/carla_scene_graphs) (GPL-3.0); please observe upstream license terms if redistributing the CARLA online extractor.

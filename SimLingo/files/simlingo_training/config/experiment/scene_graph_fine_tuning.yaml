@@ -1,0 +1,67 @@
+# @package _global_
+# [GraphPilot] SimLingo SG10 training configuration (default: Actor-Only + JSON + Template V2 -> 88.9 DS)
+defaults:
+  - /data_module: carla_bucket_v12_dreamer
+  - /model/vision_model: vlm
+  - /data_module/base_dataset: dataset
+
+model:
+  lr: 1e-6
+  weight_decay: 0.2
+
+  predict_route_as_wps: True
+  speed_wps_mode: 2d
+  language_model:
+    variant: 'OpenGVLab/InternVL2-1B'
+    lora: True
+    lora_alpha: 64
+    lora_r: 32
+    lora_dropout: 0.3
+  vision_model:
+    variant: 'OpenGVLab/InternVL2-1B'
+
+data_module:
+  batch_size: 8
+  num_workers: 8
+  # dreamer_dataset: null
+  base_dataset:
+    data_path: database/simlingo_dataset # TODO: update path to your SimLingo dataset
+    bucket_path: database/bucketsv2_simlingo # TODO: update path to your SimLingo buckets
+    pred_len: 11
+    cut_bottom_quarter: True
+    use_commentary: True
+    use_qa: True
+    qa_augmentation: True
+    img_shift_augmentation: False
+    img_shift_augmentation_prob: 0.5
+    hist_len: 1
+    route_as: target_point_command
+    use_lmdrive_commands: True
+    use_old_towns: True
+    use_town13: True
+    use_safety_flag: True
+    # Scene-graph conditioning configuration (set scene_text_version: "" for SG00-FT baseline):
+    # Supported scene_text_version options:
+    #   - Template V1: "v1" (Text), "v1_json", "v1_yaml"
+    #   - Template V2: "v2" (Text), "v2_json", "v2_yaml"
+    #   - Template V3: "v3" (Text), "v3_json", "v3_yaml", "v3_empty", "v3_no-relations"
+    scene_text_version: "v2_json"
+    # Graph abstraction level (both False -> Full graph):
+    road_level: False # Collapse lanes into parent roads (Road-Level)
+    actor_only: True  # Keep only actors and pairwise relations (Actor-Only)
+
+max_epochs: 2
+val_every_n_epochs: 1
+accumulate_grad_batches: 4
+
+gpus: 8
+num_nodes: 1
+seed: 42
+name: simlingo_sg10_actor_only_json_v2
+resume: False
+resume_path: null
+checkpoint: /path/to/pretrained/simlingo/checkpoint.ckpt # TODO: update path to pretrained SimLingo checkpoint
+
+hydra:
+  run:
+    dir: outputs/${wandb_name}_${name}

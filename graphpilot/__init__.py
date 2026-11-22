@@ -16,6 +16,8 @@ from .io import IgnoreWaypointUnpickler, load_scene_graph, plot_graph
 from .prompts import (
     SUPPORTED_SCENE_TEXT_VERSIONS,
     format_scene_graph_prompt,
+    format_simlingo_driving_prompt,
+    get_scene_graph_ext,
     get_scene_graph_path,
     load_and_format_scene_graph_prompt,
 )
@@ -55,6 +57,8 @@ __all__ = [
     "corrupt_scene_graph",
     "drop_edges_into_ego",
     "format_scene_graph_prompt",
+    "format_simlingo_driving_prompt",
+    "get_scene_graph_ext",
     "get_scene_graph_path",
     "json_to_string",
     "load_and_format_scene_graph_prompt",

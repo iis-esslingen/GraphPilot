@@ -2,6 +2,12 @@
 Offline batch conversion of pickled CARLA scene graphs (`*.pkl`) into serialized
 `.txt` (Text), `.json` (JSON), and `.yaml` (YAML) files across all three
 abstraction levels (`Full`, `Road-Level`, and `Actor-Only`).
+
+Supports two discovery modes:
+  1. Index-file mode (LMDrive / BEVDriver):
+       `graphpilot-convert /path/to/dataset [--index dataset_index.txt]`
+  2. Multi-root directory scan mode (SimLingo / generic CARLA datasets):
+       `graphpilot-convert --root /path/to/dataset [--deep] [--roots-file roots.txt]`
 """
 
 from __future__ import annotations
@@ -10,7 +16,7 @@ import argparse
 import os
 from multiprocessing import Pool, cpu_count
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from networkx.readwrite import json_graph
 from tqdm import tqdm
@@ -27,6 +33,20 @@ from graphpilot.serialization import (
     scene_graph_to_prompt_short,
     scene_graph_to_yaml,
 )
+
+
+def _expected_outputs(sg_root: Path, frame_id: str) -> List[Path]:
+    return [
+        sg_root / f"{frame_id}.json",
+        sg_root / f"{frame_id}_road_level.json",
+        sg_root / f"{frame_id}_actor_only.json",
+        sg_root / f"{frame_id}.yaml",
+        sg_root / f"{frame_id}_road_level.yaml",
+        sg_root / f"{frame_id}_actor_only.yaml",
+        sg_root / f"{frame_id}.txt",
+        sg_root / f"{frame_id}_road_level.txt",
+        sg_root / f"{frame_id}_actor_only.txt",
+    ]
 
 
 def gather_tasks(
@@ -55,18 +75,50 @@ def gather_tasks(
                 if not pkl_path.is_file():
                     continue
                 frame_id = pkl_path.stem
-                want = [
-                    sg_root / f"{frame_id}.json",
-                    sg_root / f"{frame_id}_road_level.json",
-                    sg_root / f"{frame_id}_actor_only.json",
-                    sg_root / f"{frame_id}.yaml",
-                    sg_root / f"{frame_id}_road_level.yaml",
-                    sg_root / f"{frame_id}_actor_only.yaml",
-                    sg_root / f"{frame_id}.txt",
-                    sg_root / f"{frame_id}_road_level.txt",
-                    sg_root / f"{frame_id}_actor_only.txt",
-                ]
-                if skip_existing and all(p.exists() for p in want):
+                if skip_existing and all(p.exists() for p in _expected_outputs(sg_root, frame_id)):
+                    continue
+                tasks.append((pkl_path, sg_root, frame_id))
+
+    return tasks
+
+
+def gather_tasks_from_roots(
+    roots: Sequence[Path],
+    *,
+    skip_existing: bool = True,
+    deep: bool = False,
+) -> List[Tuple[Path, Path, str]]:
+    """
+    Find every `*.pkl` under `scene_graph` folders beneath `roots` (without requiring
+    an index file, e.g., for SimLingo route trees).
+    """
+    tasks: List[Tuple[Path, Path, str]] = []
+    seen_sg_roots: set[Path] = set()
+
+    for base in roots:
+        if not base.exists():
+            print(f"[warn] root {base} does not exist; skipping")
+            continue
+        if deep:
+            sg_dirs = [p for p in base.rglob("scene_graph") if p.is_dir()]
+        else:
+            sg_dirs = []
+            if (base / "scene_graph").is_dir():
+                sg_dirs.append(base / "scene_graph")
+            for d in base.iterdir():
+                if d.is_dir() and (d / "scene_graph").is_dir():
+                    sg_dirs.append(d / "scene_graph")
+
+        for sg_root in sg_dirs:
+            if sg_root in seen_sg_roots:
+                continue
+            seen_sg_roots.add(sg_root)
+
+            for pkl_path in sorted(sg_root.glob("*.pkl")):
+                if not pkl_path.is_file():
+                    continue
+                frame_id = pkl_path.stem
+                if skip_existing and all(p.exists() for p in _expected_outputs(sg_root, frame_id)):
                     continue
                 tasks.append((pkl_path, sg_root, frame_id))
 
@@ -131,19 +183,58 @@ def _worker(task: Tuple[Path, Path, str]) -> bool:
         return False
 
 
-def main() -> None:
+def run_conversion(tasks: Sequence[Tuple[Path, Path, str]], workers: int) -> None:
+    """Execute `_worker` over `tasks` using a multiprocessing pool."""
+    if not tasks:
+        print("Nothing to convert - all scene-graphs already processed or no *.pkl found.")
+        return
+
+    n_routes = len({t[1].parent for t in tasks})
+    print(f"  Found {len(tasks)} graphs across {n_routes} route folders.")
+    print(f"  Spawning {workers} worker processes ...")
+
+    with Pool(workers) as pool:
+        for _ in tqdm(
+            pool.imap_unordered(_worker, tasks),
+            total=len(tasks),
+            unit="graph",
+            desc="Converting",
+        ):
+            pass
+
+    print("  Conversion finished.")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "dataset_root",
+        nargs="?",
         type=Path,
-        help="Dataset root that contains all route folders",
+        help="Dataset root containing `dataset_index.txt` (LMDrive / BEVDriver mode)",
     )
     parser.add_argument(
         "--index",
         default="dataset_index.txt",
-        help="Index file relative to dataset root [default: dataset_index.txt]",
+        help="Index file relative to dataset_root [default: dataset_index.txt]",
+    )
+    parser.add_argument(
+        "--root",
+        dest="roots",
+        action="append",
+        help="Base directory containing route folders (can be given multiple times; SimLingo mode)",
+    )
+    parser.add_argument(
+        "--roots-file",
+        type=Path,
+        help="Optional text file with one root directory per line",
+    )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="Search recursively (`rglob`) for `scene_graph` folders under `--root`",
     )
     parser.add_argument(
         "--workers",
@@ -154,35 +245,45 @@ def main() -> None:
     parser.add_argument(
         "--skip_existing",
         action="store_true",
-        help="Skip frames whose converted scene-graph files already exist",
+        help="Skip frames whose converted scene-graph files already exist (index mode)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-skip-existing",
+        action="store_true",
+        help="Re-convert even if output files already exist (root-scan mode)",
+    )
+    args = parser.parse_args(argv)
 
-    root = args.dataset_root.expanduser().resolve()
-    index = (root / args.index).resolve()
+    if args.roots or args.roots_file:
+        roots: List[Path] = []
+        if args.roots_file:
+            for line in args.roots_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    roots.append(Path(line))
+        if args.roots:
+            roots.extend(Path(r) for r in args.roots)
+        roots = sorted({p.expanduser().resolve() for p in roots})
+        tasks = gather_tasks_from_roots(
+            roots,
+            skip_existing=not args.no_skip_existing,
+            deep=args.deep,
+        )
+    elif args.dataset_root is not None:
+        root = args.dataset_root.expanduser().resolve()
+        index = (root / args.index).resolve()
+        if index.is_file():
+            tasks = gather_tasks(root, index, args.skip_existing)
+        else:
+            tasks = gather_tasks_from_roots(
+                [root],
+                skip_existing=not args.no_skip_existing,
+                deep=args.deep,
+            )
+    else:
+        parser.error("Provide `dataset_root` or at least one `--root` / `--roots-file`.")
 
-    if not index.is_file():
-        parser.error(f"index file {index} not found")
-
-    tasks = gather_tasks(root, index, args.skip_existing)
-    if not tasks:
-        print("Nothing to convert - all scene-graphs already processed?")
-        return
-
-    n_routes = len({t[1].parent for t in tasks})
-    print(f"  Found {len(tasks)} graphs in {n_routes} routes.")
-    print(f"  Spawning {args.workers} worker processes ...")
-
-    with Pool(args.workers) as pool:
-        for _ in tqdm(
-            pool.imap_unordered(_worker, tasks),
-            total=len(tasks),
-            unit="graph",
-            desc="Converting",
-        ):
-            pass
-
-    print("  Conversion finished.")
+    run_conversion(tasks, args.workers)
 
 
 if __name__ == "__main__":

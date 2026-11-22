@@ -68,7 +68,7 @@ cp -r /path/to/GraphPilot/LMDrive/files/tools .
 
 1. Run upstream CARLA data collection (`data_collection/base_script.sh`). `auto_pilot.py` saves slimmed ego-centric `nx.MultiDiGraph` snapshots to `<route>/scene_graph/%04d.pkl` alongside `measurements/`, `rgb_*/`, and `lidar/`.
 2. Run the standard LMDrive cleaning pipeline (`batch_stat_blocked_data.py` → `batch_rm_blocked_data.py` → `batch_recollect_data.py` → `batch_merge_*.py`). The patched scripts keep `scene_graph/%04d.pkl` synchronized when blocked frames are removed.
-3. Batch-convert all `.pkl` graphs into `Full` (`scene_graph/`), `Road-Level` (`scene_graph_road/`), and `Actor-Only` (`scene_graph_actors/`) `.txt`/`.json`/`.yaml` files:
+3. Batch-convert all `.pkl` graphs into `Full` (`%04d.*`), `Road-Level` (`%04d_road_level.*`), and `Actor-Only` (`%04d_actor_only.*`) `.txt`/`.json`/`.yaml` files inside `<route>/scene_graph/`:
 
 ```bash
 python tools/data_preprocessing/batch_convert_scene_graph_data.py /path/to/LMDrive/dataset --workers 16
@@ -92,7 +92,7 @@ cp -r /path/to/GraphPilot/LMDrive/files/leaderboard/scripts .
 **2. Configure paths and representation**
 
 Edit `LAVIS/lavis/projects/lmdrive/scene_graph_fine_tuning_nonotice.yaml`:
-- Update `preception_model_ckpt`, `llm_model`, `llm_pretrained_ckpt`, and `storage` (`train` and `val`) to point to your dataset containing `scene_graph/`, `scene_graph_road/`, and `scene_graph_actors/`.
+- Update `preception_model_ckpt`, `llm_model`, `llm_pretrained_ckpt`, and `storage` (`train` and `val`) to point to your dataset containing converted `scene_graph/` annotations.
 - Select the desired GraphPilot configuration (both `train` and `val` splits):
 
 | Setting | `enable_scene_graph` | `actor_only` | `road_level` | `scene_text_version` |
