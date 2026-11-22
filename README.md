@@ -25,7 +25,7 @@
 
 Language-conditioned end-to-end planners map sensor streams and navigation commands directly to trajectories through a pretrained LLM/VLM, yet lack explicit relational grounding of surrounding traffic participants and map topology. **GraphPilot** injects ego-centric scene graphs directly into the LLM prompt without architectural changes or extra trainable adapters:
 
-- 🧠 **Training-only conditioning (`SG10`)** provides serialized scene graphs exclusively during fine-tuning while keeping visual token extraction (`Q-Former`) conditioned on the clean navigation command—acting as relational privileged supervision with **zero test-time latency or perception overhead** (`56.9 ms` median per step, unchanged from baseline).
+- 🧠 **Training-only conditioning (`SG10`)** provides serialized scene graphs exclusively during fine-tuning, acting as relational privileged supervision with **zero test-time latency or perception overhead**.
 - 🎯 **Hierarchical graph abstraction** distills dense lane-level CARLA graphs (**Full**) into **Road-Level** and compact **Actor-Only** graphs (`~10×` fewer tokens), avoiding attention dilution while preserving critical agent interactions.
 - 📝 **Structured serialization & prompt templates** format ego-centric graphs as natural-language triples (**Text**), **JSON**, **YAML**, or **Free-form** prose across progressive prompt scaffolds (**V1–V3**).
 
